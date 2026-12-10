@@ -1,346 +1,125 @@
 # Quero-Quero
 
-Preparação e continual pretraining reprodutíveis de corpora PT-BR para o
-`Polygl0t/Tucano2-0.6B-Base`.
+What changes when Brazilian Portuguese forum conversations replace part of the general web text used to continue training a language model?
 
-## Estado
+Quero-Quero studies that question with two full-parameter training runs starting from [Tucano 2 0.6B Base](https://huggingface.co/Polygl0t/Tucano2-0.6B-Base). Both use the same tokenizer, sequence length, training schedule and token budget. The experiment changes which documents occupy specific positions in that schedule.
 
-A etapa de preparação de dados está implementada para os seis datasets. Ela
-valida e seleciona documentos, faz limpeza conservadora, deduplicação exata
-intradataset, tokenização com o tokenizer original, separação por documento,
-packing e escrita de shards verificáveis.
+The repository contains the corpus preparation code, training configurations, Slurm jobs and evaluation protocols. Reproducing the runs requires access to the source data and compute. The detailed research and operations notes are in Portuguese.
 
-O continual pretraining full-parameter, a avaliação por loss/perplexidade,
-checkpoints retomáveis e a exportação Hugging Face também estão implementados.
-Os alvos executáveis são uma P100 de 12 GB ou duas L40S no mesmo nó. A execução
-real continua dependente dos derivados locais e da alocação Slurm do cluster.
+## The paired experiment
 
-A [reavaliação intrínseca do Adrenaline](docs/adrenaline-corrective-evaluation.md)
-prepara um teste por threads externas e controla repetição contra o treino.
-Reutiliza Base, Geral e Fórum/Tec em uma GPU, sem treinar nem sobrescrever os
-resultados originais; CPU e GPU têm comandos separados e retomáveis.
+Each run uses **416,000 sequences of 1,024 tokens**, or **425,984,000 input tokens** over 52,000 optimizer steps. The two runs share 250,441 sequences from BrWaC, GigaVerbo, WackyWacky and MultiWOZ-PTBR. The remaining 165,559 positions differ.
 
-## Contrato da preparação
-
-| Item | Valor |
+| Training run | What fills the remaining positions |
 | --- | --- |
-| modelo/tokenizer | `Polygl0t/Tucano2-0.6B-Base` |
-| revisão | `dad97dc864a8f9a1d240fb9351d098f3af9511d7` |
-| tamanho da sequência | 1.024 tokens, sem padding |
-| seed | 42 |
-| formato | Parquet com compressão ZSTD |
-| shard | até 1.024 sequências |
-| `smoke` | 8 sequências de treino + 2 de avaliação |
-| `mvp` | 256 sequências de treino + 32 de avaliação |
+| [General](configs/training/l40s-real-general.json) | 165,559 additional BrWaC sequences |
+| [Forum/Tech](configs/training/l40s-real-forum-tech.json) | 82,780 Adrenaline sequences and 82,779 OuterSpace sequences |
 
-Cada sequência contém somente `sequence_id`, `input_ids`, hashes das
-referências de origem e contagens de tokens por referência. Texto, URLs,
-identificadores pessoais, `labels` e `attention_mask` não são persistidos nos
-shards.
+The [allocation](configs/allocations/paired-real-allocation.json) records source capacity and sampling without replacement. The [schedule code](queroquero/paired_plan.py) matches positions across runs. The original base model provides a third point of comparison.
 
-O tokenizer, vocabulário, IDs e special tokens permanecem inalterados. O EOS é
-inserido entre documentos; somente a cauda final com menos de 1.024 tokens é
-descartada e contabilizada.
+### How the models are compared
 
-## Datasets
+- **Language modelling.** Measure loss and perplexity by corpus. The [Adrenaline re-evaluation](docs/adrenaline-corrective-evaluation.md) holds out entire threads and rejects blocks that share an exact span of at least 32 tokens with a prepared training block. It preserves the original evaluation and runs without retraining.
+- **Classification.** Fit logistic regression on embeddings from each model using the same ten splits of a [private labelled dataset](docs/classification-dataset.md). The [primary comparison](docs/classification-evaluation.md) uses macro-F1 for broad forum categories, given the title and first post.
+- **Training progress.** The [diagnostics](docs/classification-diagnostics.md) track conditional negative log-likelihood at steps 0, 13k, 26k, 39k and 52k. They also examine classification with fewer labelled examples. That analysis is exploratory because it reuses previously examined test sets.
 
-| ID da CLI | Dataset | Fonte selecionada |
-| --- | --- | --- |
-| `brwac` | [BrWaC-CLEAN](docs/datasets/brwac.md) | `BrWac.zip` → `data/*.txt` |
-| `wackywacky` | [WackyWacky](docs/datasets/wackywacky.md) | `wacky/pages.tsv` filtrado |
-| `multiwoz_ptbr` | [MultiWOZ-PTBR](docs/datasets/multiwoz-ptbr.md) | 17 arquivos `dialogues_*.json` |
-| `outerspace` | [OuterSpace](docs/datasets/outerspace.md) | `conversations*.zip` |
-| `adrenaline` | [Adrenaline](docs/datasets/adrenaline.md) | `conversations*.zip` |
-| `gigaverbo` | [GigaVerbo-v2](docs/datasets/gigaverbo.md) | `gigaverbo-v2/default/train-*.parquet` local e pinado |
+These measurements answer different questions. A model can assign higher probability to forum text without making forum categories easier to separate with a linear classifier.
 
-Os limites e regras de cada fonte ficam em `configs/datasets/`; as regras
-comuns ficam em `configs/preparation.json`.
+## Try the preparation code
 
-O snapshot rotulado do Adrenaline também pode ser preparado como dataset
-canônico, privado e sem split para a avaliação downstream. O contrato e os
-comandos estão em
-[`docs/classification-dataset.md`](docs/classification-dataset.md).
-A avaliação pareada posterior por embeddings e regressão logística está em
-[`docs/classification-evaluation.md`](docs/classification-evaluation.md).
-As curvas low-shot, NLL condicional inédita e dose por checkpoints estão em
-[`docs/classification-diagnostics.md`](docs/classification-diagnostics.md).
-
-## Instalação
-
-Use Python 3.12 em um ambiente virtual gerenciado pelo `uv` para preparação:
+For a first look, run the synthetic packing and allocation tests. They exercise document boundaries and the paired schedule without the private corpora or a GPU. Use Python 3.12 and `uv` from the repository root.
 
 ```sh
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
+.venv/bin/python -m unittest tests.test_packing tests.test_paired_plan tests.test_config
 ```
 
-A preparação não depende de PyTorch. Para as seis fontes locais, copie o
-arquivo de ambiente e ajuste a raiz somente leitura uma vez:
+Preparation does not require PyTorch. The broader test suite is available with `.venv/bin/python -m unittest discover -v` in an environment with the relevant optional dependencies.
 
-```sh
-cp .env.example .env
-```
+### Prepare one local source
 
-`PTBR_OUTPUT_ROOT` é opcional: quando ausente ou definido como `derived`, a
-saída fica no repositório. Um caminho relativo é resolvido a partir do projeto;
-um caminho absoluto permite armazenar os derivados em outro volume. O `.env` é
-local e ignorado pelo Git.
+Copy `.env.example` to `.env` on first setup. Set `PTBR_DATASET_ROOT` to the read-only source directory. The optional `PTBR_OUTPUT_ROOT` defaults to `derived/` in the project and can point to a separate volume. Keep the input and output trees separate. The private classification workflows also use `PTBR_CLASSIFICATION_ROOT`.
 
-Os comandos de preparação passam explicitamente por `uv` e pelo interpretador
-`.venv/bin/python`; não use o Python do sistema. No cluster, o runner de treino
-ativa o mesmo ambiente pelo Conda antes de chamar `python` diretamente.
-
-As dependências de GPU ficam separadas para que a preparação continue sem
-PyTorch. Na P100, instale o ambiente pinado com:
-
-```sh
-./scripts/install_training_dependencies.sh
-```
-
-Isso instala `torch==2.7.1+cu118` e `bitsandbytes==0.50.0`. CUDA 11.8 é
-intencional: a P100 usa a arquitetura Pascal `sm_60`, removida dos builds CUDA
-13.
-
-Para duas L40S, instale apenas as dependências comuns, sem tornar
-`bitsandbytes` obrigatório:
-
-```sh
-./scripts/install_training_dependencies_l40s.sh
-```
-
-GigaVerbo é lido por streaming diretamente dos 224 Parquets locais. A cópia
-deve preservar o índice `.cache/huggingface/trees/<revisão>.json` criado pelo
-download, usado para confirmar a lista, os tamanhos e os hashes sem reler
-centenas de gigabytes.
-
-## Executar
-
-Prepare um dataset e um perfil por vez:
-
-```sh
-uv run \
-  --env-file .env \
-  --python .venv/bin/python \
-  -m queroquero.prepare run \
-  --dataset brwac \
-  --profile smoke
-```
-
-O progresso é escrito em `stderr` por fase e por checkpoint, sem registrar
-texto, URLs ou identificadores da fonte. O resultado final permanece como JSON
-em `stdout`.
-
-Troque `brwac` por qualquer ID da tabela e use `mvp` somente quando a fonte e o
-orçamento local tiverem sido conferidos. O perfil `smoke` serve apenas para
-validar a engenharia; não é uma amostra de pesquisa.
-
-Cada execução resolvida recebe um `preparation-id` derivado da configuração,
-do tokenizer e do fingerprint da fonte:
-
-```text
-derived/<dataset>/<preparation-id>/
-├── train/shard-*.parquet
-├── eval/shard-*.parquet
-├── dataset_manifest.json
-├── preparation_metrics.json
-├── progress.json
-└── boilerplate_report.json   # somente WackyWacky MVP
-```
-
-Checkpoints intermediários permitem retomar a leitura. A retomada só é aceita
-quando configuração e fonte continuam compatíveis; shards são publicados por
-renomeação atômica depois da validação. Uma execução completa existente é
-revalidada e reutilizada.
-
-Para verificar novamente todos os shards e hashes sem reler a fonte:
-
-```sh
-uv run \
-  --env-file .env \
-  --python .venv/bin/python \
-  -m queroquero.prepare validate \
-  --path derived/brwac/<preparation-id>
-```
-
-## Scripts auxiliares
-
-A pasta `scripts/` contém os comandos locais de preparação e inspeção. Ambos
-localizam a raiz do projeto automaticamente, carregam `.env` pelo `uv`, usam
-somente `.venv/bin/python` e mantêm o cache do `uv` em `cache/uv` por padrão.
-
-| Script | Finalidade |
+| CLI name | Expected source and preparation notes |
 | --- | --- |
-| `scripts/prepare_smoke_all.sh` | Executar o perfil `smoke` dos seis datasets, medir cada duração e continuar quando uma fonte falhar. |
-| `scripts/inspect_preparation.sh` | Validar uma preparação e resumir schema, shards, compressão, contagens e métricas sem imprimir conteúdo. |
-| `scripts/inspect_smoke_all.sh` | Localizar o smoke mais recente de cada dataset e decodificar a row 0 do split de treino. |
-| `scripts/inspect_preparation.py` | Implementação Python do inspetor; normalmente é chamada pelo wrapper `.sh`. |
-| `scripts/install_training_dependencies.sh` | Instalar e conferir o stack P100 no Conda atual. |
-| `scripts/install_training_dependencies_l40s.sh` | Instalar e conferir o stack L40S sem bitsandbytes obrigatório. |
-| `scripts/submit_p100.sh` | Submeter um modo de treino exigindo partição e nó P100 explícitos. |
-| `scripts/train_p100.sbatch` | Executar preflight, smoke, MVP, retomada ou validação dentro do Slurm. |
-| `scripts/submit_l40s.sh` | Submeter os modos explícitos Geral/Fórum-Tec em duas L40S, sem fixar nó. |
-| `scripts/submit_paired_preparation.sh` | Submeter auditoria, preparação serial e verificação pareada via Slurm. |
-| `scripts/train_l40s.sbatch` | Executar os modos distribuídos com `torchrun`. |
-| `scripts/submit_classification.sh` | Preparar, validar e criar splits determinísticos do benchmark Adrenaline. |
-| `scripts/prepare_classification.sbatch` | Executar a preparação privada CPU-only no Slurm por até 24 horas. |
-| `scripts/install_classification_dependencies.sh` | Instalar e conferir o scikit-learn fixado para a avaliação downstream. |
-| `scripts/submit_classification_evaluation.sh` | Submeter preflight, embeddings, tuning, avaliação final e relatório pareado. |
-| `scripts/classification_embeddings.sbatch` | Extrair embeddings em duas L40S com Gloo e chunks retomáveis. |
-| `scripts/classification_probe.sbatch` | Executar os arrays CPU de regressão logística e os relatórios. |
-| `scripts/submit_classification_diagnostics.sh` | Submeter auditoria, coorte, low-shot, NLL por estado e relatório diagnóstico. |
-| `scripts/classification_diagnostics_cpu.sbatch` | Executar auditoria, preparação, low-shot e validações diagnósticas em CPU. |
-| `scripts/classification_diagnostics_gpu.sbatch` | Executar preflight e NLL em uma L40S, sem DDP/NCCL. |
+| `brwac` | [BrWaC-CLEAN](docs/datasets/brwac.md), text files inside `BrWac.zip` |
+| `wackywacky` | [WackyWacky](docs/datasets/wackywacky.md), filtered rows from `wacky/pages.tsv` |
+| `multiwoz_ptbr` | [MultiWOZ-PTBR](docs/datasets/multiwoz-ptbr.md), 17 dialogue JSON files |
+| `outerspace` | [OuterSpace](docs/datasets/outerspace.md), conversation archives |
+| `adrenaline` | [Adrenaline](docs/datasets/adrenaline.md), conversation archives |
+| `gigaverbo` | [GigaVerbo-v2](docs/datasets/gigaverbo.md), 224 local Parquet files and their pinned Hugging Face tree index |
 
-O fluxo de auditoria, alocação sem reposição e dois treinos pareados de
-aproximadamente 12 horas cada está em
-[`docs/training-real-l40s.md`](docs/training-real-l40s.md). Os budgets
-`paired_real` só são versionados depois que os seis relatórios de capacidade
-do cluster forem alocados e passarem por `materialize-paired-real`; até lá, os
-modos pareados do Slurm falham fechados.
-
-Execute todos os smoke tests de preparação:
+The first run needs access to the pinned tokenizer or a populated cache. Start with a small engineering check on one source.
 
 ```sh
-./scripts/prepare_smoke_all.sh
+uv run --env-file .env --python .venv/bin/python -m queroquero.prepare run \
+  --dataset brwac --profile smoke
 ```
 
-Para inspecionar e decodificar a primeira sequência de treino dos seis smokes:
+Progress goes to stderr and the final JSON summary goes to stdout. With the default output root, look under `derived/brwac/` for the preparation ID. It depends on the source fingerprint, configuration and tokenizer. The directory contains train and evaluation shards, a manifest, metrics and progress information.
 
-```bash
-./scripts/inspect_smoke_all.sh
-```
-
-O comando retorna código diferente de zero ao final caso qualquer dataset
-falhe. Execuções interrompidas podem continuar dos checkpoints compatíveis.
-
-Para validar e inspecionar schema, contagens, compressão, proveniência agregada
-e métricas em um único relatório seguro:
+Set `PREP` to that directory to verify the shards without rereading the source.
 
 ```sh
-./scripts/inspect_preparation.sh derived/brwac/<preparation-id>
+PREP="derived/brwac/REPLACE_WITH_PREPARATION_ID"
+uv run --env-file .env --python .venv/bin/python -m queroquero.prepare validate --path "$PREP"
+./scripts/inspect_preparation.sh "$PREP"
 ```
 
-O inspetor não imprime texto nem hashes de documentos por padrão. Para uma
-avaliação linguística local e explícita, é possível decodificar uma única
-sequência:
+The inspector reports schema, counts, compression and provenance. For a private local inspection, append `--decode-sample --split train --row 0`. Decoded text can contain personal information. Keep it out of logs, fixtures, documentation and commits.
 
-```sh
-./scripts/inspect_preparation.sh \
-  derived/brwac/<preparation-id> \
-  --decode-sample \
-  --split train \
-  --row 0
-```
+With all sources available, [prepare_smoke_all.sh](scripts/prepare_smoke_all.sh) runs them sequentially and reports failures. [inspect_smoke_all.sh](scripts/inspect_smoke_all.sh) **prints decoded text** from the latest smoke preparations.
 
-O conteúdo decodificado é dado real e não deve ser copiado para logs, testes,
-commits ou documentação.
+## From documents to training batches
 
-## Revisão de boilerplate do WackyWacky
+The [source adapters](queroquero/datasets/) read archives and streams in place. Preparation cleans text, removes exact duplicates within each source and assigns each document or conversation to a split by stable reference hash before [packing](queroquero/packing.py). Cross-source duplication can still occur.
 
-O perfil `smoke` usa `remove_exact` automaticamente e grava
-`boilerplate_report.json` sem interromper a execução. No perfil `mvp`,
-as contagens agregadas foram revisadas e a decisão versionada em
-`filters.boilerplate.decision_by_profile.mvp` é `remove_exact`. O valor
-`pending` permanece como gate de revisão: produz o mesmo relatório agregado,
-encerra com status de revisão e não publica shards finais. As decisões finais
-possíveis são:
+The [shared configuration](configs/preparation.json) pins model and tokenizer revision `dad97dc864a8f9a1d240fb9351d098f3af9511d7` and seed 42. Packing inserts EOS between documents, keeps the original vocabulary and records discarded tails. Each sequence has exactly 1,024 tokens without padding.
 
-- `keep`: mantém o texto dos candidatos;
-- `remove_exact`: remove parágrafos exatos com pelo menos 80 caracteres,
-  repetidos em 5 documentos e 3 domínios, e janelas exatas de 3 linhas com ao
-  menos 60 caracteres, repetidas em 5 documentos do mesmo domínio.
+Zstandard-compressed Parquet shards hold up to 1,024 sequences each. Rows contain a sequence ID, token IDs, hashed source references and per-reference token counts. Token IDs can be decoded, so the shards remain sensitive even without separate text or URL fields. Compatible runs resume from checkpoints. The writer validates shards before publishing them by atomic rename.
 
-Depois da normalização, o WackyWacky remove globalmente cada linha não vazia
-com menos de 40 caracteres, inclusive quando um documento contém várias
-quebras de linha. Páginas identificadas como busca, categoria, tag ou arquivo
-são descartadas antes da descompactação usando somente título e URL em memória.
-Falhas limitadas ao campo `text` — MD5 ou hexadecimal inválido, payload vazio,
-frame Zstandard inválido ou corrompido, limite descomprimido excedido e saída
-não UTF-8 — descartam apenas o registro e são contabilizadas por motivo. O TSV
-continua estrito, bytes inválidos nunca são substituídos e nenhum campo do
-registro é escrito nos logs.
+<details>
+<summary>How repeated web text is handled</summary>
 
-Depois dos filtros, documentos afetados são descartados quando restam menos de
-300 caracteres ou quando mais de 80% do texto normalizado foi removido. A troca
-de `pending` para uma decisão final reutiliza os candidatos do scan completo;
-alterar qualquer limiar inicia um novo scan.
+The [WackyWacky rules](configs/datasets/wackywacky.json) exclude listing pages before decompression, discard short lines and count invalid payloads by failure reason. The TSV parser remains strict. The smoke and MVP profiles remove exact repeated paragraphs across domains and repeated three-line blocks within a domain.
 
-O relatório v2 e as métricas desses filtros não contêm exemplos, URLs, títulos,
-hashes de blocos ou conteúdo da fonte.
+The paragraph threshold is 80 characters across at least five documents and three domains. The block threshold is 60 characters across at least five documents on one domain. Documents must retain at least 300 characters and at least 20% of their normalized text.
 
-## Continual pretraining na P100 ou em 2× L40S
+The aggregate boilerplate report omits source examples. A pending review stops final shard publication. A decision to keep or remove the candidates can reuse a compatible scan. Changing thresholds requires a new scan.
 
-O treino usa os seis datasets em proporções iguais, sem LoRA, adapters,
-quantização dos pesos ou alteração do tokenizer. Os parâmetros permanecem em
-FP32; forward e backward usam autocast FP16 com escala dinâmica. Gradient
-checkpointing, microbatch 1 e AdamW8bit mantêm o uso de memória compatível com
-a P100 de 12 GB.
+</details>
 
-Nas duas L40S, o mesmo batch global de oito sequências é dividido em quatro
-sequências por rank. O treino usa DDP/NCCL, BF16 sem scaler, AdamW fundido e
-três microbatches sob `no_sync()`; o quarto sincroniza o gradiente global. Os
-pesos, gradientes e estados do AdamW permanecem FP32.
+## Training and reproduction
 
-| Perfil | treino/avaliação por dataset | passos | checkpoint |
+For the paired runs, follow the [two-GPU experiment guide](docs/training-real-l40s.md). It covers capacity audits, allocation, preparation, verification and submission. The checked-in allocation and both training configurations define the experiment. Rebuilding them requires matching source reports.
+
+For smaller checks, `smoke` and `mvp` use equal contributions from all six sources. Their budgets differ from the paired experiment.
+
+| Profile | Train / eval sequences per source | Optimizer steps | Intermediate checkpoint |
 | --- | ---: | ---: | ---: |
 | `smoke` | 8 / 2 | 6 | 3 |
 | `mvp` | 256 / 32 | 192 | 96 |
 
-As configurações `queroquero-training-config/v2` ficam em `configs/training/`.
-Antes de qualquer treino, o preflight exige o hardware exato do perfil, wheel
-CUDA 11.8, todos os seis manifests atuais e um passo global real sem OOM ou
-valores não finitos. O perfil L40S exige dois ranks, duas GPUs homogêneas com
-compute capability `sm_89`, kernels CUDA binariamente compatíveis, BF16, NCCL e
-AdamW fundido.
-
-O fluxo completo de instalação, cache, submissão, retomada, monitoramento e
-validação está em [`docs/training-p100.md`](docs/training-p100.md) e
-[`docs/training-l40s.md`](docs/training-l40s.md).
-
-As interfaces principais são:
+**One 12 GB P100.** The [P100 guide](docs/training-p100.md) uses CUDA 11.8 for Pascal, FP16 autocast, gradient checkpointing and an 8-bit AdamW optimizer. Install the pinned environment with [the P100 installer](scripts/install_training_dependencies.sh). After model caching and preparation, a small run in the allocated GPU environment looks like this.
 
 ```sh
 python -m queroquero.train cache-model
 python -m queroquero.train preflight --config configs/training/p100-smoke.json
 python -m queroquero.train run --config configs/training/p100-smoke.json
-python -m queroquero.train run --config configs/training/p100-smoke.json --resume
-python -m queroquero.train run --config configs/training/p100-mvp.json
-python -m queroquero.train validate --artifact artifacts/<artifact-id>
 ```
 
-O alvo L40S executa `preflight` e `run` exclusivamente por:
+**Two L40S GPUs on one node.** The [L40S guide](docs/training-l40s.md) and [installer](scripts/install_training_dependencies_l40s.sh) use DDP, NCCL, BF16 autocast and fused AdamW. Each rank accumulates four microbatches of one sequence. Gradients synchronize on the fourth, giving a global batch of eight sequences. Launch distributed preflight and training with `torchrun`.
 
 ```sh
-torchrun --standalone --nproc_per_node=2 \
-  -m queroquero.train run --config configs/training/l40s-mvp.json
+torchrun --standalone --nproc_per_node=2 -m queroquero.train preflight --config configs/training/l40s-mvp.json
+torchrun --standalone --nproc_per_node=2 -m queroquero.train run --config configs/training/l40s-mvp.json
 ```
 
-Runs, métricas, checkpoints, logs e pesos permanecem fora do Git. O MVP mede
-loss e perplexidade por dataset antes e depois do epoch. Uma regressão bloqueia
-promoção, mas não apaga o artefato técnico; OOM, NaN, hashes divergentes ou
-tokenizer alterado encerram a execução sem fallback silencioso.
+Both paths update all model parameters. Preflight checks the hardware, software stack and six manifests and exercises a training step. Use `--resume` with a compatible run. The MVP compares loss and perplexity before and after training. A regression blocks promotion while retaining the technical artifact.
 
-## Segurança e proveniência
+The [Slurm scripts](scripts/) also cover paired preparation, embedding extraction, CPU classification, diagnostics and the held-out evaluation. The [model artifact contract](docs/model-artifact-contract.md) describes Hugging Face export and validation with `python -m queroquero.train validate --artifact PATH`.
 
-Fontes são abertas somente para leitura e ZIPs não são extraídos. A separação
-treino/avaliação ocorre por hash estável da referência antes do packing, de
-modo que um documento ou conversa não atravesse os splits. Deduplicação cruzada
-e mistura de datasets não fazem parte desta etapa.
+## Data access
 
-Dados, caches, derivados, manifests de execução e shards permanecem ignorados
-pelo Git. Não registre conteúdo de fonte em documentação, fixtures, testes ou
-logs. GigaVerbo e todos os derivados continuam
-`internal_research_only`; uma eventual exportação dependerá da revisão das
-permissões dos corpora.
-
-## Testes
-
-As fixtures sintéticas exercitam os seis adapters e o núcleo comum sem copiar
-registros reais:
-
-```sh
-.venv/bin/python -m unittest discover -v
-```
-
-O exportador e o validador executam o contrato documentado em
-[`docs/model-artifact-contract.md`](docs/model-artifact-contract.md).
+Source data, caches, prepared shards, run outputs, checkpoints and model weights stay outside Git. GigaVerbo and its derivatives are marked `internal_research_only`. Review the permissions of every contributing corpus before distributing any derived artifact.
